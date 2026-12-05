@@ -35,12 +35,35 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            token = self.active.set((db, module, records, None))
             try:
                 yield
                 db.execute(
                     "UPDATE modules SET records=? WHERE name=?",
                     (json.dumps(records, ensure_ascii=False), module),
+                )
+            finally:
+                self.active.reset(token)
+
+    @contextmanager
+    def edit_many(self, anchor_module: str):
+        """多模块事务：锚点模块先载入快照，事务中读取过的模块在提交时统一落库。
+
+        与单模块 edit 共用同一 ContextVar，rows() 在事务内对每个模块只读取一次，
+        并缓存可变快照，保证跨表校验与写入看到同一份数据。
+        """
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshots: dict[str, list] = {anchor_module: self.read(db, anchor_module)}
+            token = self.active.set((db, anchor_module, snapshots[anchor_module], snapshots))
+            try:
+                yield snapshots
+                db.executemany(
+                    "UPDATE modules SET records=? WHERE name=?",
+                    [
+                        (json.dumps(records, ensure_ascii=False), module)
+                        for module, records in snapshots.items()
+                    ],
                 )
             finally:
                 self.active.reset(token)
@@ -58,7 +81,12 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
+            db, current, records, snapshots = active
+            if snapshots is not None:
+                # 多模块事务：缓存每个模块的快照，保证事务内重复读取一致
+                if module not in snapshots:
+                    snapshots[module] = self.read(db, module)
+                return snapshots[module]
             return records if module == current else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
@@ -69,13 +97,13 @@ class Store:
     def overview(self):
         with closing(self.connect()) as db:
             modules = []
-            for key, encoded in db.execute(
+            for name, encoded in db.execute(
                 "SELECT name, records FROM modules ORDER BY name"
             ):
                 rows = json.loads(encoded)
                 modules.append(
                     dict(
-                        name=key,
+                        name=name,
                         created=len(rows),
                         pending=sum(bool(r.get("pending")) for r in rows),
                         abnormal=sum(bool(r.get("abnormal")) for r in rows),
